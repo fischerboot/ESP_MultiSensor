@@ -7,10 +7,6 @@
 #include <EspMultiLogger.h>
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
-#include <Wire.h>
-#include <Adafruit_BME280.h>
-#include <Adafruit_BMP280.h>
-#include <Adafruit_Sensor.h>
 #include <WiFiManager.h> // https://github.com/tzapu/WiFiManager
 #include <time.h>
 #include <EEPROM.h>
@@ -35,15 +31,6 @@ char mqtt_pass[MQTT_PASS_LEN] = "";
 #define MQTT_RETRY_INTERVAL 5000 // ms
 unsigned long lastMqttAttempt = 0;
 
-char MQTT_TOPIC_PIR[60];
-char MQTT_TOPIC_BME_PRESSUR[60];
-char MQTT_TOPIC_BME_temp[60];
-char MQTT_TOPIC_BMP_PRESSUR[60];
-char MQTT_TOPIC_BMP_temp[60];
-char MQTT_TOPIC_BME_hum[60];
-char MQTT_TOPIC_TEMP[60];
-char MQTT_TOPIC_PRESSURE[60];
-
 // Health monitoring topics
 char MQTT_TOPIC_HEALTH_STATUS[60];
 char MQTT_TOPIC_HEALTH_RSSI[60];
@@ -51,21 +38,29 @@ char MQTT_TOPIC_HEALTH_HEAP[60];
 char MQTT_TOPIC_HEALTH_UPTIME[60];
 char MQTT_TOPIC_HEALTH_WIFI[60];
 char MQTT_TOPIC_HEALTH_MQTT[60];
-char MQTT_TOPIC_HEALTH_SENSOR[60];
 char MQTT_TOPIC_HEALTH_MQTT_FAILS[60];
 char MQTT_TOPIC_AVAILABILITY[60];  // LWT topic for device availability
 
-#define PIR_PIN 12 // D6/GPIO2 PIR sensor pin
-Adafruit_BME280 bme; // I2C (changed from bme to bmp)
-Adafruit_BMP280 bmp; // I2C (changed from bme to bmp)
+const uint8_t GPIO_OUTPUT_PINS[] = {D0, D1, D2, D3, D4, D5, D6, D7, D8};
+const size_t GPIO_OUTPUT_COUNT = sizeof(GPIO_OUTPUT_PINS) / sizeof(GPIO_OUTPUT_PINS[0]);
+enum GpioPattern {
+  GPIO_PATTERN_CHASE,
+  GPIO_PATTERN_ALTERNATE,
+  GPIO_PATTERN_WAVE,
+  GPIO_PATTERN_TWINKLE,
+  GPIO_PATTERN_TWINKLE_FAST,
+  GPIO_PATTERN_OFF,
+  GPIO_PATTERN_MANUAL
+};
+GpioPattern activeGpioPattern = GPIO_PATTERN_CHASE;
+bool gpioOutputStates[GPIO_OUTPUT_COUNT] = {};
+uint8_t gpioBrightnessPercent = 100;
+size_t gpioPatternStep = 0;
+unsigned long lastGpioPatternUpdate = 0;
+bool gpioPatternNeedsUpdate = false;
+bool gpioTopicsSubscribed = false;
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
-
-// Sensor detection
-enum SensorType { SENSOR_UNKNOWN = 0, SENSOR_BME280, SENSOR_BMP280 };
-SensorType detectedSensor = SENSOR_UNKNOWN;
-#define SENSOR_IS_BME() (detectedSensor == SENSOR_BME280)
-#define SENSOR_IS_BMP() (detectedSensor == SENSOR_BMP280)
 
 bool tzApplied = false;      // true if POSIX TZ was applied by system
 bool tzFallbackActive = false; // true if we forced CET fallback
@@ -145,27 +140,12 @@ void formatLocalTime(time_t nowUtc, char* buf, size_t len) {
   }
 }
 
-unsigned long lastSensorCheck = 0;
-const long Sensor_read_Interval = 500; // ms
-
-// Thresholds for publishing (adjust as needed)
-const float TEMP_THRESHOLD = 0.5;     // °C
-const float PRESSURE_THRESHOLD = 1.0; // hPa
-const float HUM_THRESHOLD = 2.0;      // %
-const float myAltitude = 138.4; // Example: 350 meters above sea level
-
-// Last published values
-float lastTemp = NAN;
-float lastHum = NAN;
-float lastPressure = NAN;
-
 EspMultiLogger* InfoLogger;
 EspMultiLogger* DebugLogger;
 bool on = true;
 
 // Health Monitor instance
 HealthMonitor healthMonitor;
-int pirState =0;
 #define DEFAULT_DEVICE_PREFIX "ESP_Default"
 char device_prefix[16] = DEFAULT_DEVICE_PREFIX ; // Default prefix
 
@@ -306,44 +286,6 @@ void publishHomeAssistantDiscovery() {
 
   InfoLogger->println("Publishing Home Assistant discovery messages...");
 
-  // PIR sensor
-  snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/%s_pir/config", device_prefix);
-  snprintf(payload, sizeof(payload), 
-    "{\"name\":\"PIR %s\",\"device_class\":\"motion\",\"state_topic\":\"%s\",\"unique_id\":\"%s_pir\","
-    "\"availability_topic\":\"%s\",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\"}}",
-    device_prefix, MQTT_TOPIC_PIR, device_prefix, MQTT_TOPIC_AVAILABILITY, device_prefix, device_prefix);
-  mqttClient.publish(topic, payload);
-  InfoLogger->println("  PIR discovery published");
-
-  // Temperature sensor
-  snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_temp/config", device_prefix);
-  snprintf(payload, sizeof(payload), 
-    "{\"name\":\"Temperature %s\",\"device_class\":\"temperature\",\"state_topic\":\"%s\",\"unit_of_measurement\":\"°C\","
-    "\"unique_id\":\"%s_temp\",\"availability_topic\":\"%s\",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\"}}",
-    device_prefix, MQTT_TOPIC_TEMP, device_prefix, MQTT_TOPIC_AVAILABILITY, device_prefix, device_prefix);
-  mqttClient.publish(topic, payload);
-  InfoLogger->println("  Temperature discovery published");
-
-  // Pressure sensor
-  snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_pressure/config", device_prefix);
-  snprintf(payload, sizeof(payload), 
-    "{\"name\":\"Pressure %s\",\"device_class\":\"pressure\",\"state_topic\":\"%s\",\"unit_of_measurement\":\"hPa\","
-    "\"unique_id\":\"%s_pressure\",\"availability_topic\":\"%s\",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\"}}",
-    device_prefix, MQTT_TOPIC_PRESSURE, device_prefix, MQTT_TOPIC_AVAILABILITY, device_prefix, device_prefix);
-  mqttClient.publish(topic, payload);
-  InfoLogger->println("  Pressure discovery published");
-
-  // Humidity sensor (only if BME280)
-  if (SENSOR_IS_BME()) {
-    snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_humidity/config", device_prefix);
-    snprintf(payload, sizeof(payload), 
-      "{\"name\":\"Humidity %s\",\"device_class\":\"humidity\",\"state_topic\":\"%s\",\"unit_of_measurement\":\"%%\","
-      "\"unique_id\":\"%s_humidity\",\"availability_topic\":\"%s\",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\"}}",
-      device_prefix, MQTT_TOPIC_BME_hum, device_prefix, MQTT_TOPIC_AVAILABILITY, device_prefix, device_prefix);
-    mqttClient.publish(topic, payload);
-    InfoLogger->println("  Humidity discovery published");
-  }
-
   // Health Status Sensor
   snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_health/config", device_prefix);
   snprintf(payload, sizeof(payload), 
@@ -464,12 +406,6 @@ void publishHealthMetrics() {
   }
   mqttClient.loop();
   
-  // Sensor Type
-  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_SENSOR, health.sensor.type.c_str(), true)) {
-    healthMonitor.recordMQTTFailure();
-  }
-  mqttClient.loop();
-  
   // MQTT Failures - DON'T record failure here to avoid feedback loop!
   snprintf(buffer, sizeof(buffer), "%u", health.mqtt.failures);
   mqttClient.publish(MQTT_TOPIC_HEALTH_MQTT_FAILS, buffer, false);
@@ -478,9 +414,215 @@ void publishHealthMetrics() {
   InfoLogger->printf("Health published: %s\n", healthMonitor.getStatusString().c_str());
 }
 
+const char* gpioPatternName(GpioPattern pattern) {
+  switch (pattern) {
+    case GPIO_PATTERN_CHASE: return "chase";
+    case GPIO_PATTERN_ALTERNATE: return "alternate";
+    case GPIO_PATTERN_WAVE: return "wave";
+    case GPIO_PATTERN_TWINKLE: return "twinkle";
+    case GPIO_PATTERN_TWINKLE_FAST: return "twinkle_fast";
+    case GPIO_PATTERN_OFF: return "off";
+    case GPIO_PATTERN_MANUAL: return "manual";
+  }
+  return "unknown";
+}
+
+void setGpioOutput(size_t outputIndex, bool high, bool logChange = true, bool forceUpdate = false) {
+  bool stateChanged = gpioOutputStates[outputIndex] != high;
+  if (!stateChanged && !forceUpdate) return;
+
+  gpioOutputStates[outputIndex] = high;
+  uint8_t pwmValue = high ? static_cast<uint8_t>((gpioBrightnessPercent * 255U) / 100U) : 0;
+  analogWrite(GPIO_OUTPUT_PINS[outputIndex], pwmValue);
+  if (logChange && stateChanged) {
+    InfoLogger->printf("GPIO output D%u (GPIO %u) set %s\n",
+                       static_cast<unsigned int>(outputIndex),
+                       static_cast<unsigned int>(GPIO_OUTPUT_PINS[outputIndex]),
+                       high ? "ON" : "OFF");
+  }
+}
+
+void setAllGpioOutputs(bool high) {
+  for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+    setGpioOutput(i, high);
+  }
+}
+
+bool payloadEquals(const byte* payload, unsigned int length, const char* expected) {
+  size_t expectedLength = strlen(expected);
+  return length == expectedLength && memcmp(payload, expected, expectedLength) == 0;
+}
+
+bool parseBrightness(const byte* payload, unsigned int length, uint8_t& brightness) {
+  if (length == 0 || length > 3) return false;
+
+  unsigned int value = 0;
+  for (unsigned int i = 0; i < length; i++) {
+    if (payload[i] < '0' || payload[i] > '9') return false;
+    value = value * 10 + payload[i] - '0';
+  }
+  if (value > 100) return false;
+
+  brightness = static_cast<uint8_t>(value);
+  return true;
+}
+
+void selectGpioPattern(GpioPattern pattern) {
+  setAllGpioOutputs(false);
+  activeGpioPattern = pattern;
+  gpioPatternStep = 0;
+  gpioPatternNeedsUpdate = pattern != GPIO_PATTERN_OFF;
+  InfoLogger->printf("GPIO pattern selected: %s\n", gpioPatternName(pattern));
+}
+
+void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
+  char payloadText[24];
+  unsigned int loggedLength = length < sizeof(payloadText) - 1 ? length : sizeof(payloadText) - 1;
+  if (loggedLength > 0) memcpy(payloadText, payload, loggedLength);
+  payloadText[loggedLength] = '\0';
+  InfoLogger->printf("MQTT GPIO message: topic=%s payload=%s%s\n",
+                     topic, payloadText, length > loggedLength ? "..." : "");
+
+  char brightnessTopic[64];
+  snprintf(brightnessTopic, sizeof(brightnessTopic), "%s/gpio/brightness/set", device_prefix);
+  if (strcmp(topic, brightnessTopic) == 0) {
+    uint8_t brightness;
+    if (!parseBrightness(payload, length, brightness)) {
+      InfoLogger->println("Invalid GPIO brightness; expected a value from 0 to 100");
+      return;
+    }
+
+    gpioBrightnessPercent = brightness;
+    for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+      setGpioOutput(i, gpioOutputStates[i], false, true);
+    }
+    InfoLogger->printf("GPIO brightness set to %u%% (PWM %u/255)\n",
+                       static_cast<unsigned int>(gpioBrightnessPercent),
+                       static_cast<unsigned int>((gpioBrightnessPercent * 255U) / 100U));
+    return;
+  }
+
+  char patternTopic[64];
+  snprintf(patternTopic, sizeof(patternTopic), "%s/gpio/pattern/set", device_prefix);
+  if (strcmp(topic, patternTopic) == 0) {
+    if (payloadEquals(payload, length, "chase") || payloadEquals(payload, length, "test")) {
+      selectGpioPattern(GPIO_PATTERN_CHASE);
+    } else if (payloadEquals(payload, length, "alternate")) {
+      selectGpioPattern(GPIO_PATTERN_ALTERNATE);
+    } else if (payloadEquals(payload, length, "wave")) {
+      selectGpioPattern(GPIO_PATTERN_WAVE);
+    } else if (payloadEquals(payload, length, "twinkle")) {
+      selectGpioPattern(GPIO_PATTERN_TWINKLE);
+    } else if (payloadEquals(payload, length, "twinkle_fast")) {
+      selectGpioPattern(GPIO_PATTERN_TWINKLE_FAST);
+    } else if (payloadEquals(payload, length, "off")) {
+      selectGpioPattern(GPIO_PATTERN_OFF);
+    } else {
+      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, or off");
+    }
+    return;
+  }
+
+  for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+    char expectedTopic[64];
+    snprintf(expectedTopic, sizeof(expectedTopic), "%s/gpio/D%u/set", device_prefix, static_cast<unsigned int>(i));
+    if (strcmp(topic, expectedTopic) != 0) continue;
+
+    uint8_t pin = GPIO_OUTPUT_PINS[i];
+    bool outputHigh;
+    if ((length == 2 && memcmp(payload, "ON", 2) == 0) ||
+        (length == 1 && payload[0] == '1')) {
+      outputHigh = true;
+    } else if ((length == 3 && memcmp(payload, "OFF", 3) == 0) ||
+               (length == 1 && payload[0] == '0')) {
+      outputHigh = false;
+    } else {
+      InfoLogger->printf("Invalid payload for D%u (GPIO %u)\n",
+                         static_cast<unsigned int>(i), static_cast<unsigned int>(pin));
+      return;
+    }
+
+    if (activeGpioPattern != GPIO_PATTERN_MANUAL) {
+      setAllGpioOutputs(false);
+      activeGpioPattern = GPIO_PATTERN_MANUAL;
+      InfoLogger->println("GPIO pattern stopped by manual command");
+    }
+    setGpioOutput(i, outputHigh);
+    return;
+  }
+
+  InfoLogger->printf("Ignoring unknown GPIO topic: %s\n", topic);
+}
+
+void updateGpioPattern() {
+  if (activeGpioPattern == GPIO_PATTERN_OFF || activeGpioPattern == GPIO_PATTERN_MANUAL) return;
+
+  unsigned long now = millis();
+  unsigned long interval = 250;
+  if (activeGpioPattern == GPIO_PATTERN_CHASE) interval = 1000;
+  else if (activeGpioPattern == GPIO_PATTERN_ALTERNATE) interval = 500;
+  bool fastTwinkle = activeGpioPattern == GPIO_PATTERN_TWINKLE_FAST;
+  if (!fastTwinkle && !gpioPatternNeedsUpdate && now - lastGpioPatternUpdate < interval) return;
+  gpioPatternNeedsUpdate = false;
+  lastGpioPatternUpdate = now;
+
+  switch (activeGpioPattern) {
+    case GPIO_PATTERN_CHASE:
+      setAllGpioOutputs(false);
+      setGpioOutput(gpioPatternStep, true);
+      gpioPatternStep = (gpioPatternStep + 1) % GPIO_OUTPUT_COUNT;
+      break;
+
+    case GPIO_PATTERN_ALTERNATE:
+      for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+        setGpioOutput(i, i % 2 == gpioPatternStep);
+      }
+      gpioPatternStep = 1 - gpioPatternStep;
+      break;
+
+    case GPIO_PATTERN_WAVE:
+      setAllGpioOutputs(false);
+      for (size_t i = 0; i < 3; i++) {
+        setGpioOutput((gpioPatternStep + i) % GPIO_OUTPUT_COUNT, true);
+      }
+      gpioPatternStep = (gpioPatternStep + 1) % GPIO_OUTPUT_COUNT;
+      break;
+
+    case GPIO_PATTERN_TWINKLE: {
+      unsigned int randomPattern = static_cast<unsigned int>(random(0, 1 << GPIO_OUTPUT_COUNT));
+      for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+        setGpioOutput(i, (randomPattern & (1U << i)) != 0);
+      }
+      break;
+    }
+
+    case GPIO_PATTERN_TWINKLE_FAST: {
+      unsigned int randomPattern = static_cast<unsigned int>(random(0, 1 << GPIO_OUTPUT_COUNT));
+      for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+        setGpioOutput(i, (randomPattern & (1U << i)) != 0, false);
+      }
+      break;
+    }
+
+    case GPIO_PATTERN_OFF:
+    case GPIO_PATTERN_MANUAL:
+      break;
+  }
+}
+
 void handleMqttConnection() {
   if (mqttClient.connected()){
     mqttClient.loop();
+    if (!gpioTopicsSubscribed) {
+      char gpioCommandTopic[48];
+      snprintf(gpioCommandTopic, sizeof(gpioCommandTopic), "%s/gpio/+/set", device_prefix);
+      if (mqttClient.subscribe(gpioCommandTopic)) {
+        gpioTopicsSubscribed = true;
+        InfoLogger->println("Subscribed to GPIO command topics");
+      } else {
+        InfoLogger->println("Failed to subscribe to GPIO command topics");
+      }
+    }
     // Publish discovery messages on first connection
     if (!discoveryPublished && discoveryPlatform != DISCOVERY_NONE) {
       publishDiscoveryMessages();
@@ -490,6 +632,7 @@ void handleMqttConnection() {
     }
   } else{
     healthMonitor.setMQTTConnected(false);
+    gpioTopicsSubscribed = false;
     discoveryPublished = false; // Reset on disconnect
     unsigned long now = millis();
     if (now - lastMqttAttempt < MQTT_RETRY_INTERVAL) return;
@@ -551,20 +694,6 @@ void myTelnetWelcome(WiFiClient& client) {
     
     // MQTT Topics
     client.print("Topics:\r\n");
-    client.print("  PIR: "); client.print(MQTT_TOPIC_PIR); client.print("\r\n");
-    client.print("  Temp: "); client.print(MQTT_TOPIC_TEMP); client.print("\r\n");
-    client.print("  Pressure: "); client.print(MQTT_TOPIC_PRESSURE); client.print("\r\n");
-    if (detectedSensor == SENSOR_BME280) {
-      client.print("  Humidity: "); client.print(MQTT_TOPIC_BME_hum); client.print("\r\n");
-    }
-    
-    // Sensor Configuration
-    client.print("\r\n--- Sensor Configuration ---\r\n");
-    client.print("PIR Pin: GPIO"); client.print(PIR_PIN); client.print("\r\n");
-    client.print("Altitude: "); client.print(myAltitude); client.print(" m\r\n");
-    client.print("Thresholds: Temp="); client.print(TEMP_THRESHOLD);
-    client.print("°C, Pressure="); client.print(PRESSURE_THRESHOLD); client.print(" hPa\r\n");
-    
     // Health Status (non-redundant information only)
     client.print("\r\n--- Health Status ---\r\n");
     HealthMonitor::HealthData health = healthMonitor.getData();
@@ -607,15 +736,6 @@ void myTelnetWelcome(WiFiClient& client) {
     }
     client.print("\r\n");
     
-    // Sensor health (unique info: operational status and last read timing)
-    client.print("Sensor: "); client.print(health.sensor.type);
-    if (health.sensor.operational) {
-      client.print(" - OK (last read "); client.print(health.sensor.lastReadAge); client.print("s ago)");
-    } else {
-      client.print(" - NOT OPERATIONAL");
-    }
-    client.print("\r\n");
-    
     client.print("======================================\r\n");
 }
 
@@ -624,7 +744,16 @@ void setup() {
   Serial.begin(115200);
   Serial.print("\n Starting Version:");
   Serial.println(versionStr);
-  pinMode(PIR_PIN, INPUT);
+  analogWriteRange(255);
+  for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+    pinMode(GPIO_OUTPUT_PINS[i], OUTPUT);
+    analogWrite(GPIO_OUTPUT_PINS[i], 0);
+  }
+  gpioOutputStates[0] = true;
+  analogWrite(GPIO_OUTPUT_PINS[0], 255);
+  lastGpioPatternUpdate = millis();
+  Serial.printf("GPIO pattern chase: D0 (GPIO %u) ON\n",
+                static_cast<unsigned int>(GPIO_OUTPUT_PINS[0]));
 
   // Load persisted config (if any) before creating WiFiManager parameters
   loadConfig();
@@ -740,35 +869,13 @@ void setup() {
     }
   });
   ArduinoOTA.begin();
-  // BME/BMP280 init (try both common I2C addresses)
-  bool bmeFound = bme.begin(0x76) || bme.begin(0x77);
-  if (bmeFound) {
-    detectedSensor = SENSOR_BME280;
-    InfoLogger->println("Detected BME280 (humidity available)");
-  } else {
-    bool bmpFound = bmp.begin(0x76) || bmp.begin(0x77);
-    if (bmpFound) {
-      detectedSensor = SENSOR_BMP280;
-      InfoLogger->println("Detected BMP280 (no humidity)");
-    } else {
-      detectedSensor = SENSOR_UNKNOWN;
-      InfoLogger->println("Could not find BME/BMP280 sensor!");
-    }
-  }
-
   // --- MQTT setup with dynamic server/port and client name ---
   char mqttClientName[32];
   snprintf(mqttClientName, sizeof(mqttClientName), "%s_MultiSensor", device_prefix);
   mqttClient.setServer(mqtt_server, atoi(mqtt_port));
+  mqttClient.setCallback(handleGpioMqttMessage);
   // Store client name for use in mqttReconnect
   mqttClient.setBufferSize(512); // Increased for health JSON (~350 bytes worst case)
-
-  // Set MQTT topics based on device prefix (generic topics for temp/pressure)
-  snprintf(MQTT_TOPIC_PIR, sizeof(MQTT_TOPIC_PIR), "esp/sensor/pir/%s", device_prefix);
-  snprintf(MQTT_TOPIC_TEMP, sizeof(MQTT_TOPIC_TEMP), "esp/sensor/temperature/%s", device_prefix);
-  snprintf(MQTT_TOPIC_PRESSURE, sizeof(MQTT_TOPIC_PRESSURE), "esp/sensor/pressure/%s", device_prefix);
-  // keep BME humidity topic (only published when BME present)
-  snprintf(MQTT_TOPIC_BME_hum, sizeof(MQTT_TOPIC_BME_hum), "esp/sensor/humidity/%s", device_prefix);
 
   // Set health monitoring topics
   snprintf(MQTT_TOPIC_HEALTH_STATUS, sizeof(MQTT_TOPIC_HEALTH_STATUS), "%s/health/status", device_prefix);
@@ -777,7 +884,6 @@ void setup() {
   snprintf(MQTT_TOPIC_HEALTH_UPTIME, sizeof(MQTT_TOPIC_HEALTH_UPTIME), "%s/health/uptime", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_WIFI, sizeof(MQTT_TOPIC_HEALTH_WIFI), "%s/health/wifi", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_MQTT, sizeof(MQTT_TOPIC_HEALTH_MQTT), "%s/health/mqtt", device_prefix);
-  snprintf(MQTT_TOPIC_HEALTH_SENSOR, sizeof(MQTT_TOPIC_HEALTH_SENSOR), "%s/health/sensor", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_MQTT_FAILS, sizeof(MQTT_TOPIC_HEALTH_MQTT_FAILS), "%s/health/mqtt_fails", device_prefix);
   snprintf(MQTT_TOPIC_AVAILABILITY, sizeof(MQTT_TOPIC_AVAILABILITY), "%s/availability", device_prefix);
 
@@ -790,18 +896,6 @@ void setup() {
   // Initialize Health Monitor
   healthMonitor.begin(versionStr);
 
-  // Set initial sensor type after sensor detection
-  if (detectedSensor == SENSOR_BME280) {
-    healthMonitor.setSensorType("BME280");
-    healthMonitor.setSensorOperational(true);
-  } else if (detectedSensor == SENSOR_BMP280) {
-    healthMonitor.setSensorType("BMP280");
-    healthMonitor.setSensorOperational(true);
-  } else {
-    healthMonitor.setSensorType("NONE");
-    healthMonitor.setSensorOperational(false);
-  }
-
   InfoLogger->println("Health monitoring initialized");
 
   EspMultiLogger::setTelnetWelcomeCallback(myTelnetWelcome);
@@ -813,75 +907,11 @@ void loop() {
   EspMultiLogger::loopLogger();
 
   handleMqttConnection();
+  updateGpioPattern();
 
   // Health monitoring check
   if (healthMonitor.shouldUpdate()) {
     publishHealthMetrics();
-  }
-
-  unsigned long now = millis();
-  if (now - lastSensorCheck > Sensor_read_Interval) {
-    lastSensorCheck = now;
-    int newPIRState = digitalRead(PIR_PIN);
-    if(newPIRState != pirState) {
-      InfoLogger->printf("PIR state changed from %d to %d\n", pirState, newPIRState);
-      pirState = newPIRState;
-      mqttClient.publish(MQTT_TOPIC_PIR, pirState ? "1" : "0");
-    }
-
-    // Read current sensor values from detected sensor
-    float temp = NAN;
-    float pressure = NAN;
-    float hum = NAN;
-    float seaLevelPressure = NAN;
-
-    if (SENSOR_IS_BME()) {
-      temp = bme.readTemperature();
-      pressure = bme.readPressure() / 100.0F;
-      hum = bme.readHumidity();
-      seaLevelPressure = bme.seaLevelForAltitude(myAltitude, pressure);
-    } else if (SENSOR_IS_BMP()) {
-      temp = bmp.readTemperature();
-      pressure = bmp.readPressure() / 100.0F;
-      seaLevelPressure = bmp.seaLevelForAltitude(myAltitude, pressure);
-    }
-
-    // use generic topics for temp/pressure regardless of sensor
-    const char* topicTemp = MQTT_TOPIC_TEMP;
-    const char* topicPressure = MQTT_TOPIC_PRESSURE;
-
-    // Record successful sensor read for health monitoring
-    if (!isnan(temp) || !isnan(pressure)) {
-      healthMonitor.recordSensorRead();
-    }
-
-    // Only publish if value changed beyond threshold
-    if (!isnan(temp) && (isnan(lastTemp) || fabs(temp - lastTemp) > TEMP_THRESHOLD)) {
-      char payload[16];
-      snprintf(payload, sizeof(payload), "%.2f", temp);
-      mqttClient.publish(topicTemp, payload);
-      lastTemp = temp;
-      
-      InfoLogger->printf("Temp published: %.2f\n", temp);
-    }
-    // Humidity
-    if (SENSOR_IS_BME()) {
-      if (!isnan(hum) && (isnan(lastHum) || fabs(hum - lastHum) > HUM_THRESHOLD)) {
-        char payload[16];
-        snprintf(payload, sizeof(payload), "%.2f", hum);
-        mqttClient.publish(MQTT_TOPIC_BME_hum, payload);
-        lastHum = hum;
-        InfoLogger->printf("Hum published: %.2f\n", hum);
-      }
-    }
-    // Pressure
-    if (!isnan(seaLevelPressure) && (isnan(lastPressure) || fabs(seaLevelPressure - lastPressure) > PRESSURE_THRESHOLD)) {
-      char payload[16];
-      snprintf(payload, sizeof(payload), "%.2f", seaLevelPressure);
-      mqttClient.publish(topicPressure, payload);
-      lastPressure = seaLevelPressure;
-      InfoLogger->printf("Pressure published: %.2f\n", seaLevelPressure);
-    }
   }
 
 }
