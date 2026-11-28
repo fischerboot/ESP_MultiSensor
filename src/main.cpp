@@ -18,9 +18,9 @@ Configuration
 */
 const char* versionStr = "20260331v1.15";
 
-#define LED 2
-
 #define MQTT_PASS_LEN 80
+
+#define ONBOARD_LED_PIN 2
 
 char mqtt_server[40] = "192.168.2.127";
 char mqtt_port[6] = "1883";
@@ -41,7 +41,11 @@ char MQTT_TOPIC_HEALTH_MQTT[60];
 char MQTT_TOPIC_HEALTH_MQTT_FAILS[60];
 char MQTT_TOPIC_AVAILABILITY[60];  // LWT topic for device availability
 
-const uint8_t GPIO_OUTPUT_PINS[] = {D0, D1, D2, D3, D4, D5, D6, D7, D8};
+// Logical D0-D14 outputs; UART, strapping, flash, and input-only pins are excluded.
+const uint8_t GPIO_OUTPUT_PINS[] = {
+  4, 13, 14, 16, 17, 18, 19, 21, 22,
+  23, 25, 26, 27, 32, 33
+};
 const size_t GPIO_OUTPUT_COUNT = sizeof(GPIO_OUTPUT_PINS) / sizeof(GPIO_OUTPUT_PINS[0]);
 enum GpioPattern {
   GPIO_PATTERN_CHASE,
@@ -49,6 +53,7 @@ enum GpioPattern {
   GPIO_PATTERN_WAVE,
   GPIO_PATTERN_TWINKLE,
   GPIO_PATTERN_TWINKLE_FAST,
+  GPIO_PATTERN_ON,
   GPIO_PATTERN_OFF,
   GPIO_PATTERN_MANUAL
 };
@@ -259,7 +264,7 @@ void setupTime() {
     // If local == UTC, TZ didn't apply — fallback to forcing CET
       if (tm_local.tm_hour == tm_utc.tm_hour) {
         InfoLogger->println("TZ not applied — falling back to forced CET (UTC+1)");
-        // Force CET (UTC+1). POSIX TZ sometimes isn't supported on all cores (ESP8266),
+        // Force CET (UTC+1) if the core does not apply the POSIX timezone.
         // so fall back to a fixed offset to ensure correct winter time. DST handled in software.
         configTime(3600, 0, ntpServer);
         tzFallbackActive = true;
@@ -379,14 +384,14 @@ void publishHealthMetrics() {
   mqttClient.loop();
   
   // Heap
-  snprintf(buffer, sizeof(buffer), "%u", health.system.freeHeap);
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.system.freeHeap));
   if (!mqttClient.publish(MQTT_TOPIC_HEALTH_HEAP, buffer, true)) {
     healthMonitor.recordMQTTFailure();
   }
   mqttClient.loop();
   
   // Uptime
-  snprintf(buffer, sizeof(buffer), "%u", health.system.uptime);
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.system.uptime));
   if (!mqttClient.publish(MQTT_TOPIC_HEALTH_UPTIME, buffer, false)) {
     healthMonitor.recordMQTTFailure();
   }
@@ -407,7 +412,7 @@ void publishHealthMetrics() {
   mqttClient.loop();
   
   // MQTT Failures - DON'T record failure here to avoid feedback loop!
-  snprintf(buffer, sizeof(buffer), "%u", health.mqtt.failures);
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.mqtt.failures));
   mqttClient.publish(MQTT_TOPIC_HEALTH_MQTT_FAILS, buffer, false);
   // Note: Intentionally not checking return value to prevent self-reinforcing failure count
   
@@ -421,6 +426,7 @@ const char* gpioPatternName(GpioPattern pattern) {
     case GPIO_PATTERN_WAVE: return "wave";
     case GPIO_PATTERN_TWINKLE: return "twinkle";
     case GPIO_PATTERN_TWINKLE_FAST: return "twinkle_fast";
+    case GPIO_PATTERN_ON: return "on";
     case GPIO_PATTERN_OFF: return "off";
     case GPIO_PATTERN_MANUAL: return "manual";
   }
@@ -472,6 +478,9 @@ void selectGpioPattern(GpioPattern pattern) {
   activeGpioPattern = pattern;
   gpioPatternStep = 0;
   gpioPatternNeedsUpdate = pattern != GPIO_PATTERN_OFF;
+  if (pattern == GPIO_PATTERN_ON) {
+    setAllGpioOutputs(true);
+  }
   InfoLogger->printf("GPIO pattern selected: %s\n", gpioPatternName(pattern));
 }
 
@@ -515,10 +524,12 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
       selectGpioPattern(GPIO_PATTERN_TWINKLE);
     } else if (payloadEquals(payload, length, "twinkle_fast")) {
       selectGpioPattern(GPIO_PATTERN_TWINKLE_FAST);
+    } else if (payloadEquals(payload, length, "on")) {
+      selectGpioPattern(GPIO_PATTERN_ON);
     } else if (payloadEquals(payload, length, "off")) {
       selectGpioPattern(GPIO_PATTERN_OFF);
     } else {
-      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, or off");
+      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, on, or off");
     }
     return;
   }
@@ -603,6 +614,10 @@ void updateGpioPattern() {
       }
       break;
     }
+
+    case GPIO_PATTERN_ON:
+      setAllGpioOutputs(true);
+      break;
 
     case GPIO_PATTERN_OFF:
     case GPIO_PATTERN_MANUAL:
@@ -744,7 +759,11 @@ void setup() {
   Serial.begin(115200);
   Serial.print("\n Starting Version:");
   Serial.println(versionStr);
+#if defined(ESP8266)
   analogWriteRange(255);
+#endif
+  pinMode(ONBOARD_LED_PIN, OUTPUT);
+  analogWrite(ONBOARD_LED_PIN, 0);
   for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
     pinMode(GPIO_OUTPUT_PINS[i], OUTPUT);
     analogWrite(GPIO_OUTPUT_PINS[i], 0);
@@ -780,7 +799,9 @@ void setup() {
   snprintf(apName, sizeof(apName), "%s_AccessPoint", device_prefix);
 
   wifiManager.setConfigPortalTimeout(60); // timeout in seconds (e.g., 60 seconds = 1 minute)
+  analogWrite(ONBOARD_LED_PIN, 255);
   wifiManager.startConfigPortal(apName);
+  analogWrite(ONBOARD_LED_PIN, 0);
 
   if (!wifiManager.autoConnect(apName)) {
     Serial.println("Failed to connect and hit timeout");

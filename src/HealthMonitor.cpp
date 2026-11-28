@@ -131,9 +131,9 @@ String HealthMonitor::getStatusJSON() {
         "\"timestamp\":%ld,"
         "\"last_update_ms\":%lu,"
         "\"wifi\":{\"connected\":%s,\"rssi\":%d,\"ip\":\"%s\"},"
-        "\"mqtt\":{\"connected\":%s,\"failures\":%u,\"reconnects\":%u},"
-        "\"system\":{\"uptime\":%u,\"heap\":%u,\"version\":\"%s\"},"
-        "\"sensor\":{\"type\":\"%s\",\"operational\":%s,\"last_read\":%u},"
+        "\"mqtt\":{\"connected\":%s,\"failures\":%lu,\"reconnects\":%lu},"
+        "\"system\":{\"uptime\":%lu,\"heap\":%lu,\"version\":\"%s\"},"
+        "\"sensor\":{\"type\":\"%s\",\"operational\":%s,\"last_read\":%lu},"
         "\"ntp\":{\"synced\":%s,\"timestamp\":%ld}}",
         getStatusString().c_str(),
         (long)now,
@@ -142,14 +142,14 @@ String HealthMonitor::getStatusJSON() {
         _data.wifi.rssi,
         _data.wifi.ip.c_str(),
         _data.mqtt.connected ? "true" : "false",
-        _data.mqtt.failures,
-        _data.mqtt.reconnects,
-        _data.system.uptime,
-        _data.system.freeHeap,
+        static_cast<unsigned long>(_data.mqtt.failures),
+        static_cast<unsigned long>(_data.mqtt.reconnects),
+        static_cast<unsigned long>(_data.system.uptime),
+        static_cast<unsigned long>(_data.system.freeHeap),
         _data.system.version.c_str(),
         _data.sensor.type.c_str(),
         _data.sensor.operational ? "true" : "false",
-        _data.sensor.lastReadAge,
+        static_cast<unsigned long>(_data.sensor.lastReadAge),
         _data.ntp.synced ? "true" : "false",
         (long)_data.ntp.timestamp
     );

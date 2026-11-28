@@ -2,7 +2,13 @@
 #define HEALTHMONITOR_H
 
 #include <Arduino.h>
+#if defined(ESP8266)
 #include <ESP8266WiFi.h>
+#elif defined(ESP32)
+#include <WiFi.h>
+#else
+#error "HealthMonitor requires an ESP8266 or ESP32 target"
+#endif
 #include <time.h>
 
 // Configuration
