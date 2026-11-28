@@ -26,7 +26,7 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
 4. **Control GPIOs via MQTT:**
    Publish to `<device_prefix>/gpio/D<n>/set`, where `<n>` is 0 through 14. Payloads `ON`/`1` switch the output high; `OFF`/`0` switch it low. For example: `ESP_Default/gpio/D0/set` with payload `ON`.
 
-   Set global LED brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/brightness/set`. `0` is off and `100` is full brightness; PWM dimming also applies to active patterns.
+   Set global LED brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/brightness/set`. `0` is off and `100` is full brightness; PWM dimming applies to the external LEDs and the onboard LED on GPIO2. In active patterns, the brightness is retained by each LED state change.
 
 5. **Build & Upload:**
    Use PlatformIO to build and upload the firmware to the NodeMCU-32S connected on COM5.

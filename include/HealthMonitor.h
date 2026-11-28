@@ -18,6 +18,7 @@
 #define HEALTH_HEAP_LOW 10000            // bytes
 #define HEALTH_HEAP_CRITICAL 5000        // bytes
 #define HEALTH_SENSOR_READ_TIMEOUT 300   // seconds
+#define HEALTH_MQTT_FAILURE_RESET 300000 // reset MQTT failures after 5 minutes
 
 class HealthMonitor {
 public:
@@ -101,6 +102,7 @@ private:
     HealthData _data;
     unsigned long _lastUpdate;
     unsigned long _lastSensorRead;
+    unsigned long _lastMqttFailure;
     uint32_t _checkInterval;
     String _firmwareVersion;
     String _sensorType;

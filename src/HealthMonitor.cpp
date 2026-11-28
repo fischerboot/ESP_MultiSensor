@@ -3,6 +3,7 @@
 HealthMonitor::HealthMonitor() 
     : _lastUpdate(0)
     , _lastSensorRead(0)
+    , _lastMqttFailure(0)
     , _checkInterval(HEALTH_CHECK_INTERVAL)
     , _firmwareVersion("unknown")
     , _sensorType("UNKNOWN")
@@ -81,6 +82,11 @@ void HealthMonitor::collectNTPHealth() {
 HealthMonitor::HealthStatus HealthMonitor::calculateStatus() {
     bool hasCritical = false;
     bool hasDegraded = false;
+
+    if (_data.mqtt.failures > 0 &&
+        millis() - _lastMqttFailure >= HEALTH_MQTT_FAILURE_RESET) {
+        _data.mqtt.failures = 0;
+    }
     
     // Critical conditions
     if (!_data.wifi.connected) hasCritical = true;
@@ -92,7 +98,8 @@ HealthMonitor::HealthStatus HealthMonitor::calculateStatus() {
     if (_data.wifi.rssi < HEALTH_RSSI_POOR) hasDegraded = true;
     if (_data.system.freeHeap < HEALTH_HEAP_LOW) hasDegraded = true;
     if (_data.mqtt.failures > 5) hasDegraded = true;
-    if (_data.sensor.lastReadAge > HEALTH_SENSOR_READ_TIMEOUT) hasDegraded = true;
+    if (_sensorType != "UNKNOWN" &&
+        _data.sensor.lastReadAge > HEALTH_SENSOR_READ_TIMEOUT) hasDegraded = true;
     if (!_data.ntp.synced) hasDegraded = true;
     
     if (hasCritical) return CRITICAL;
@@ -160,6 +167,7 @@ String HealthMonitor::getStatusJSON() {
 // Event Recording
 void HealthMonitor::recordMQTTFailure() {
     _data.mqtt.failures++;
+    _lastMqttFailure = millis();
 }
 
 void HealthMonitor::recordMQTTReconnect() {

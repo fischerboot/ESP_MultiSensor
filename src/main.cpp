@@ -64,6 +64,7 @@ size_t gpioPatternStep = 0;
 unsigned long lastGpioPatternUpdate = 0;
 bool gpioPatternNeedsUpdate = false;
 bool gpioTopicsSubscribed = false;
+bool onboardLedState = false;
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 
@@ -452,6 +453,10 @@ void setAllGpioOutputs(bool high) {
   for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
     setGpioOutput(i, high);
   }
+  onboardLedState = high;
+  analogWrite(ONBOARD_LED_PIN, high
+    ? static_cast<uint8_t>((gpioBrightnessPercent * 255U) / 100U)
+    : 0);
 }
 
 bool payloadEquals(const byte* payload, unsigned int length, const char* expected) {
@@ -505,6 +510,9 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
     for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
       setGpioOutput(i, gpioOutputStates[i], false, true);
     }
+    analogWrite(ONBOARD_LED_PIN, onboardLedState
+      ? static_cast<uint8_t>((gpioBrightnessPercent * 255U) / 100U)
+      : 0);
     InfoLogger->printf("GPIO brightness set to %u%% (PWM %u/255)\n",
                        static_cast<unsigned int>(gpioBrightnessPercent),
                        static_cast<unsigned int>((gpioBrightnessPercent * 255U) / 100U));
@@ -800,8 +808,10 @@ void setup() {
 
   wifiManager.setConfigPortalTimeout(60); // timeout in seconds (e.g., 60 seconds = 1 minute)
   analogWrite(ONBOARD_LED_PIN, 255);
+  onboardLedState = true;
   wifiManager.startConfigPortal(apName);
   analogWrite(ONBOARD_LED_PIN, 0);
+  onboardLedState = false;
 
   if (!wifiManager.autoConnect(apName)) {
     Serial.println("Failed to connect and hit timeout");
