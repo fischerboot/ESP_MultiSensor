@@ -9,6 +9,9 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
 - **GPIO Outputs:** D0-D14 can be controlled individually using MQTT commands.
 - **OTA Updates:** Supports over-the-air firmware updates via ArduinoOTA.
 - **Logging:** Uses EspMultiLogger for structured logging and debugging.
+- **Loop Watchdog:** Restarts the ESP if the main loop does not complete an iteration for five minutes.
+- **MQTT Watchdog:** Restarts the ESP after ten minutes of continuous MQTT disconnection while Wi-Fi remains connected.
+- **Reboot Guard:** A watchdog can restart the ESP only three times within thirty minutes; further watchdog restarts are blocked until the window expires or the ESP loses RTC memory on a full power cycle.
 
 ## Usage
 
@@ -28,11 +31,13 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
 
    Set global LED brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/brightness/set`. `0` is off and `100` is full brightness; PWM dimming applies to the external LEDs and the onboard LED on GPIO2. In active patterns, the brightness is retained by each LED state change.
 
+   Set an individual output's brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/D<n>/brightness/set`, where `<n>` is 0 through 14. For example, publish `35` to `ESP_Default/gpio/D2/brightness/set` to set D2 to 35%. This changes only that output and takes effect immediately if it is on. The global brightness topic sets all output levels at once; per-output levels are runtime-only and reset to 100% after restart.
+
 5. **Build & Upload:**
    Use PlatformIO to build and upload the firmware to the NodeMCU-32S connected on COM5.
 
 6. **Monitor:**
-   Health and connectivity information remains available on the configured MQTT health topics.
+   Health and connectivity information remains available on MQTT topics under `<device_prefix>/health/`. Heap metrics include current free heap (`heap`), minimum free heap since boot (`min_heap`), and largest currently allocatable heap block (`max_alloc_heap`). Runtime metrics include loop iterations per second, average loop duration, and maximum loop duration in microseconds (`loop_iterations_per_second`, `loop_average_duration_us`, and `loop_max_duration_us`). These new metrics are published about once per minute and retained. The Home Assistant health entity becomes unavailable if no health status update is received for five minutes; if the MQTT client disconnects unexpectedly, the MQTT Last Will publishes `offline` to `<device_prefix>/availability`.
 
 ## Improvements
 

@@ -44,7 +44,15 @@ public:
     struct SystemHealth {
         uint32_t uptime;
         uint32_t freeHeap;
+        uint32_t minFreeHeap;
+        uint32_t maxAllocHeap;
         String version;
+    };
+
+    struct LoopHealth {
+        uint32_t iterationsPerSecond;
+        uint32_t averageDurationUs;
+        uint32_t maxDurationUs;
     };
 
     struct SensorHealth {
@@ -63,6 +71,7 @@ public:
         WiFiHealth wifi;
         MQTTHealth mqtt;
         SystemHealth system;
+        LoopHealth loop;
         SensorHealth sensor;
         NTPHealth ntp;
     };
@@ -81,6 +90,7 @@ public:
     // Event recording
     void recordMQTTFailure();
     void recordMQTTReconnect();
+    void recordLoopIteration(uint32_t durationUs);
     void recordSensorRead();
     void setSensorType(const char* type);
     void setSensorOperational(bool operational);
@@ -95,6 +105,7 @@ private:
     void collectWiFiHealth();
     void collectMQTTHealth();
     void collectSystemHealth();
+    void collectLoopHealth();
     void collectSensorHealth();
     void collectNTPHealth();
     
@@ -103,6 +114,11 @@ private:
     unsigned long _lastUpdate;
     unsigned long _lastSensorRead;
     unsigned long _lastMqttFailure;
+    unsigned long _loopRateWindowStart;
+    uint32_t _loopRateIterationCount;
+    uint32_t _loopSampleCount;
+    uint64_t _loopDurationTotalUs;
+    uint32_t _loopMaxDurationUs;
     uint32_t _checkInterval;
     String _firmwareVersion;
     String _sensorType;

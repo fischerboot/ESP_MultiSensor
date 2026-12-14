@@ -4,6 +4,11 @@ HealthMonitor::HealthMonitor()
     : _lastUpdate(0)
     , _lastSensorRead(0)
     , _lastMqttFailure(0)
+    , _loopRateWindowStart(0)
+    , _loopRateIterationCount(0)
+    , _loopSampleCount(0)
+    , _loopDurationTotalUs(0)
+    , _loopMaxDurationUs(0)
     , _checkInterval(HEALTH_CHECK_INTERVAL)
     , _firmwareVersion("unknown")
     , _sensorType("UNKNOWN")
@@ -11,6 +16,9 @@ HealthMonitor::HealthMonitor()
     , _mqttConnected(false)
 {
     _data.status = UNKNOWN;
+    _data.loop.iterationsPerSecond = 0;
+    _data.loop.averageDurationUs = 0;
+    _data.loop.maxDurationUs = 0;
     _data.mqtt.failures = 0;
     _data.mqtt.reconnects = 0;
 }
@@ -32,6 +40,7 @@ void HealthMonitor::update() {
     collectWiFiHealth();
     collectMQTTHealth();
     collectSystemHealth();
+    collectLoopHealth();
     collectSensorHealth();
     collectNTPHealth();
     
@@ -61,7 +70,20 @@ void HealthMonitor::collectMQTTHealth() {
 void HealthMonitor::collectSystemHealth() {
     _data.system.uptime = millis() / 1000;  // seconds
     _data.system.freeHeap = ESP.getFreeHeap();
+    _data.system.minFreeHeap = ESP.getMinFreeHeap();
+    _data.system.maxAllocHeap = ESP.getMaxAllocHeap();
     _data.system.version = _firmwareVersion;
+}
+
+void HealthMonitor::collectLoopHealth() {
+    _data.loop.averageDurationUs = _loopSampleCount > 0
+        ? static_cast<uint32_t>(_loopDurationTotalUs / _loopSampleCount)
+        : 0;
+    _data.loop.maxDurationUs = _loopMaxDurationUs;
+
+    _loopSampleCount = 0;
+    _loopDurationTotalUs = 0;
+    _loopMaxDurationUs = 0;
 }
 
 // Sensor Health Collection
@@ -128,8 +150,8 @@ HealthMonitor::HealthData HealthMonitor::getData() {
 // Generate JSON Status
 String HealthMonitor::getStatusJSON() {
     // Use char buffer to avoid String fragmentation
-    // Reserve space for worst-case JSON size (~400 bytes)
-    char json[450];
+    // Reserve space for the extended health payload.
+    char json[640];
     time_t now = time(nullptr);
     
     // Build JSON in one shot using snprintf
@@ -139,7 +161,8 @@ String HealthMonitor::getStatusJSON() {
         "\"last_update_ms\":%lu,"
         "\"wifi\":{\"connected\":%s,\"rssi\":%d,\"ip\":\"%s\"},"
         "\"mqtt\":{\"connected\":%s,\"failures\":%lu,\"reconnects\":%lu},"
-        "\"system\":{\"uptime\":%lu,\"heap\":%lu,\"version\":\"%s\"},"
+        "\"system\":{\"uptime\":%lu,\"heap\":%lu,\"min_heap\":%lu,\"max_alloc_heap\":%lu,\"version\":\"%s\"},"
+        "\"loop\":{\"iterations_per_second\":%lu,\"average_duration_us\":%lu,\"max_duration_us\":%lu},"
         "\"sensor\":{\"type\":\"%s\",\"operational\":%s,\"last_read\":%lu},"
         "\"ntp\":{\"synced\":%s,\"timestamp\":%ld}}",
         getStatusString().c_str(),
@@ -153,7 +176,12 @@ String HealthMonitor::getStatusJSON() {
         static_cast<unsigned long>(_data.mqtt.reconnects),
         static_cast<unsigned long>(_data.system.uptime),
         static_cast<unsigned long>(_data.system.freeHeap),
+        static_cast<unsigned long>(_data.system.minFreeHeap),
+        static_cast<unsigned long>(_data.system.maxAllocHeap),
         _data.system.version.c_str(),
+        static_cast<unsigned long>(_data.loop.iterationsPerSecond),
+        static_cast<unsigned long>(_data.loop.averageDurationUs),
+        static_cast<unsigned long>(_data.loop.maxDurationUs),
         _data.sensor.type.c_str(),
         _data.sensor.operational ? "true" : "false",
         static_cast<unsigned long>(_data.sensor.lastReadAge),
@@ -173,6 +201,28 @@ void HealthMonitor::recordMQTTFailure() {
 void HealthMonitor::recordMQTTReconnect() {
     _data.mqtt.reconnects++;
     _data.mqtt.failures = 0;  // Reset failure count on successful reconnect
+}
+
+void HealthMonitor::recordLoopIteration(uint32_t durationUs) {
+    unsigned long now = millis();
+    if (_loopRateWindowStart == 0) {
+        _loopRateWindowStart = now;
+    }
+
+    _loopRateIterationCount++;
+    _loopSampleCount++;
+    _loopDurationTotalUs += durationUs;
+    if (durationUs > _loopMaxDurationUs) {
+        _loopMaxDurationUs = durationUs;
+    }
+
+    unsigned long elapsedMs = now - _loopRateWindowStart;
+    if (elapsedMs >= 1000) {
+        _data.loop.iterationsPerSecond = static_cast<uint32_t>(
+            (static_cast<uint64_t>(_loopRateIterationCount) * 1000U) / elapsedMs);
+        _loopRateIterationCount = 0;
+        _loopRateWindowStart = now;
+    }
 }
 
 void HealthMonitor::recordSensorRead() {

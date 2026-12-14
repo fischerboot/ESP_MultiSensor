@@ -12,6 +12,9 @@
 #include <EEPROM.h>
 #include <stdlib.h>
 #include <HealthMonitor.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <esp_system.h>
 
 /*
 Configuration
@@ -30,12 +33,77 @@ char mqtt_pass[MQTT_PASS_LEN] = "";
 
 #define MQTT_RETRY_INTERVAL 5000 // ms
 unsigned long lastMqttAttempt = 0;
+#define MQTT_HEALTH_EXPIRE_AFTER_SECONDS 300U
+#define LOOP_WATCHDOG_TIMEOUT_MS 300000UL
+#define MQTT_WATCHDOG_TIMEOUT_MS 600000UL
+#define WATCHDOG_REBOOT_LIMIT 3U
+#define WATCHDOG_REBOOT_WINDOW_SECONDS 1800U
+
+static portMUX_TYPE loopWatchdogMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t lastCompletedLoopMillis = 0;
+static uint32_t mqttOutageStartMillis = 0;
+RTC_DATA_ATTR static uint32_t watchdogRebootCount = 0;
+RTC_DATA_ATTR static time_t watchdogRebootWindowStart = 0;
+static bool watchdogRestartPending = false;
+
+static bool requestGuardedRestart(const char* reason) {
+  if (watchdogRestartPending) {
+    return false;
+  }
+
+  time_t now = time(nullptr);
+  const bool validTime = now > 8 * 3600 * 2;
+
+  if (validTime) {
+    if (watchdogRebootWindowStart == 0 ||
+        now - watchdogRebootWindowStart >= WATCHDOG_REBOOT_WINDOW_SECONDS) {
+      watchdogRebootCount = 0;
+      watchdogRebootWindowStart = now;
+    }
+  }
+
+  if (watchdogRebootCount >= WATCHDOG_REBOOT_LIMIT) {
+    Serial.printf("%s; reboot blocked because watchdog limit was reached (%u reboots)\n",
+                  reason, static_cast<unsigned int>(WATCHDOG_REBOOT_LIMIT));
+    return false;
+  }
+
+  watchdogRebootCount++;
+  Serial.printf("%s; restarting ESP (watchdog reboot %u/%u)\n",
+                reason,
+                static_cast<unsigned int>(watchdogRebootCount),
+                static_cast<unsigned int>(WATCHDOG_REBOOT_LIMIT));
+  watchdogRestartPending = true;
+  ESP.restart();
+  return true;
+}
+
+void loopWatchdogTask(void* parameter) {
+  (void)parameter;
+  for (;;) {
+    uint32_t lastCompleted;
+    portENTER_CRITICAL(&loopWatchdogMux);
+    lastCompleted = lastCompletedLoopMillis;
+    portEXIT_CRITICAL(&loopWatchdogMux);
+
+    if (static_cast<uint32_t>(millis() - lastCompleted) >= LOOP_WATCHDOG_TIMEOUT_MS) {
+      requestGuardedRestart("Loop watchdog timeout");
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
 
 // Health monitoring topics
 char MQTT_TOPIC_HEALTH_STATUS[60];
 char MQTT_TOPIC_HEALTH_RSSI[60];
 char MQTT_TOPIC_HEALTH_HEAP[60];
+char MQTT_TOPIC_HEALTH_MIN_HEAP[60];
+char MQTT_TOPIC_HEALTH_MAX_ALLOC_HEAP[60];
 char MQTT_TOPIC_HEALTH_UPTIME[60];
+char MQTT_TOPIC_HEALTH_LOOP_RATE[60];
+char MQTT_TOPIC_HEALTH_LOOP_AVG_US[60];
+char MQTT_TOPIC_HEALTH_LOOP_MAX_US[60];
 char MQTT_TOPIC_HEALTH_WIFI[60];
 char MQTT_TOPIC_HEALTH_MQTT[60];
 char MQTT_TOPIC_HEALTH_MQTT_FAILS[60];
@@ -59,11 +127,13 @@ enum GpioPattern {
 };
 GpioPattern activeGpioPattern = GPIO_PATTERN_CHASE;
 bool gpioOutputStates[GPIO_OUTPUT_COUNT] = {};
+uint8_t gpioOutputBrightnessPercent[GPIO_OUTPUT_COUNT] = {};
 uint8_t gpioBrightnessPercent = 100;
 size_t gpioPatternStep = 0;
 unsigned long lastGpioPatternUpdate = 0;
 bool gpioPatternNeedsUpdate = false;
 bool gpioTopicsSubscribed = false;
+bool gpioBrightnessTopicsSubscribed = false;
 bool onboardLedState = false;
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
@@ -157,7 +227,7 @@ char device_prefix[16] = DEFAULT_DEVICE_PREFIX ; // Default prefix
 
 // Auto-discovery platform selection
 enum DiscoveryPlatform { DISCOVERY_NONE = 0, DISCOVERY_HOMEASSISTANT = 1 };
-DiscoveryPlatform discoveryPlatform = DISCOVERY_HOMEASSISTANT; // Default to Home Assistant
+DiscoveryPlatform discoveryPlatform = DISCOVERY_NONE; // Default to Home Assistant
 
 // Persistent config stored in EEPROM
 #define CONFIG_MAGIC "CFG2"
@@ -288,7 +358,7 @@ void setupTime() {
 // Publish Home Assistant MQTT Discovery messages
 void publishHomeAssistantDiscovery() {
   char topic[128];
-  char payload[256];
+  char payload[512];
 
   InfoLogger->println("Publishing Home Assistant discovery messages...");
 
@@ -296,11 +366,13 @@ void publishHomeAssistantDiscovery() {
   snprintf(topic, sizeof(topic), "homeassistant/sensor/%s_health/config", device_prefix);
   snprintf(payload, sizeof(payload), 
     "{\"name\":\"Health %s\",\"state_topic\":\"%s\",\"value_template\":\"{{ value_json.status }}\","
+    "\"expire_after\":%u,"
     "\"json_attributes_topic\":\"%s\",\"unique_id\":\"%s_health\","
     "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:heart-pulse\","
     "\"availability_topic\":\"%s\","
     "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\"}}",
-    device_prefix, MQTT_TOPIC_HEALTH_STATUS, MQTT_TOPIC_HEALTH_STATUS, device_prefix, 
+    device_prefix, MQTT_TOPIC_HEALTH_STATUS, MQTT_HEALTH_EXPIRE_AFTER_SECONDS,
+    MQTT_TOPIC_HEALTH_STATUS, device_prefix,
     MQTT_TOPIC_AVAILABILITY, device_prefix, device_prefix);
   mqttClient.publish(topic, payload);
   InfoLogger->println("  Health status discovery published");
@@ -390,6 +462,36 @@ void publishHealthMetrics() {
     healthMonitor.recordMQTTFailure();
   }
   mqttClient.loop();
+
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.system.minFreeHeap));
+  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_MIN_HEAP, buffer, true)) {
+    healthMonitor.recordMQTTFailure();
+  }
+  mqttClient.loop();
+
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.system.maxAllocHeap));
+  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_MAX_ALLOC_HEAP, buffer, true)) {
+    healthMonitor.recordMQTTFailure();
+  }
+  mqttClient.loop();
+
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.loop.iterationsPerSecond));
+  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_LOOP_RATE, buffer, true)) {
+    healthMonitor.recordMQTTFailure();
+  }
+  mqttClient.loop();
+
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.loop.averageDurationUs));
+  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_LOOP_AVG_US, buffer, true)) {
+    healthMonitor.recordMQTTFailure();
+  }
+  mqttClient.loop();
+
+  snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.loop.maxDurationUs));
+  if (!mqttClient.publish(MQTT_TOPIC_HEALTH_LOOP_MAX_US, buffer, true)) {
+    healthMonitor.recordMQTTFailure();
+  }
+  mqttClient.loop();
   
   // Uptime
   snprintf(buffer, sizeof(buffer), "%lu", static_cast<unsigned long>(health.system.uptime));
@@ -439,7 +541,9 @@ void setGpioOutput(size_t outputIndex, bool high, bool logChange = true, bool fo
   if (!stateChanged && !forceUpdate) return;
 
   gpioOutputStates[outputIndex] = high;
-  uint8_t pwmValue = high ? static_cast<uint8_t>((gpioBrightnessPercent * 255U) / 100U) : 0;
+  uint8_t pwmValue = high
+    ? static_cast<uint8_t>((gpioOutputBrightnessPercent[outputIndex] * 255U) / 100U)
+    : 0;
   analogWrite(GPIO_OUTPUT_PINS[outputIndex], pwmValue);
   if (logChange && stateChanged) {
     InfoLogger->printf("GPIO output D%u (GPIO %u) set %s\n",
@@ -508,6 +612,7 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
 
     gpioBrightnessPercent = brightness;
     for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+      gpioOutputBrightnessPercent[i] = brightness;
       setGpioOutput(i, gpioOutputStates[i], false, true);
     }
     analogWrite(ONBOARD_LED_PIN, onboardLedState
@@ -516,6 +621,28 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
     InfoLogger->printf("GPIO brightness set to %u%% (PWM %u/255)\n",
                        static_cast<unsigned int>(gpioBrightnessPercent),
                        static_cast<unsigned int>((gpioBrightnessPercent * 255U) / 100U));
+    return;
+  }
+
+  for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+    char individualBrightnessTopic[64];
+    snprintf(individualBrightnessTopic, sizeof(individualBrightnessTopic),
+             "%s/gpio/D%u/brightness/set", device_prefix, static_cast<unsigned int>(i));
+    if (strcmp(topic, individualBrightnessTopic) != 0) continue;
+
+    uint8_t brightness;
+    if (!parseBrightness(payload, length, brightness)) {
+      InfoLogger->printf("Invalid brightness for D%u; expected a value from 0 to 100\n",
+                         static_cast<unsigned int>(i));
+      return;
+    }
+
+    gpioOutputBrightnessPercent[i] = brightness;
+    setGpioOutput(i, gpioOutputStates[i], false, true);
+    InfoLogger->printf("GPIO D%u brightness set to %u%% (PWM %u/255)\n",
+                       static_cast<unsigned int>(i),
+                       static_cast<unsigned int>(brightness),
+                       static_cast<unsigned int>((brightness * 255U) / 100U));
     return;
   }
 
@@ -635,6 +762,7 @@ void updateGpioPattern() {
 
 void handleMqttConnection() {
   if (mqttClient.connected()){
+    mqttOutageStartMillis = millis();
     mqttClient.loop();
     if (!gpioTopicsSubscribed) {
       char gpioCommandTopic[48];
@@ -644,6 +772,17 @@ void handleMqttConnection() {
         InfoLogger->println("Subscribed to GPIO command topics");
       } else {
         InfoLogger->println("Failed to subscribe to GPIO command topics");
+      }
+    }
+    if (!gpioBrightnessTopicsSubscribed) {
+      char gpioBrightnessTopic[64];
+      snprintf(gpioBrightnessTopic, sizeof(gpioBrightnessTopic),
+               "%s/gpio/+/brightness/set", device_prefix);
+      if (mqttClient.subscribe(gpioBrightnessTopic)) {
+        gpioBrightnessTopicsSubscribed = true;
+        InfoLogger->println("Subscribed to individual GPIO brightness topics");
+      } else {
+        InfoLogger->println("Failed to subscribe to individual GPIO brightness topics");
       }
     }
     // Publish discovery messages on first connection
@@ -656,8 +795,15 @@ void handleMqttConnection() {
   } else{
     healthMonitor.setMQTTConnected(false);
     gpioTopicsSubscribed = false;
+    gpioBrightnessTopicsSubscribed = false;
     discoveryPublished = false; // Reset on disconnect
     unsigned long now = millis();
+    if (mqttOutageStartMillis == 0) {
+      mqttOutageStartMillis = now;
+    } else if (WiFi.status() == WL_CONNECTED &&
+               now - mqttOutageStartMillis >= MQTT_WATCHDOG_TIMEOUT_MS) {
+      requestGuardedRestart("MQTT watchdog timeout");
+    }
     if (now - lastMqttAttempt < MQTT_RETRY_INTERVAL) return;
     lastMqttAttempt = now;
 
@@ -767,6 +913,9 @@ void setup() {
   Serial.begin(115200);
   Serial.print("\n Starting Version:");
   Serial.println(versionStr);
+  Serial.printf("Reset reason: %d; watchdog reboot count: %u\n",
+                static_cast<int>(esp_reset_reason()),
+                static_cast<unsigned int>(watchdogRebootCount));
 #if defined(ESP8266)
   analogWriteRange(255);
 #endif
@@ -774,6 +923,7 @@ void setup() {
   analogWrite(ONBOARD_LED_PIN, 0);
   for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
     pinMode(GPIO_OUTPUT_PINS[i], OUTPUT);
+    gpioOutputBrightnessPercent[i] = gpioBrightnessPercent;
     analogWrite(GPIO_OUTPUT_PINS[i], 0);
   }
   gpioOutputStates[0] = true;
@@ -906,13 +1056,18 @@ void setup() {
   mqttClient.setServer(mqtt_server, atoi(mqtt_port));
   mqttClient.setCallback(handleGpioMqttMessage);
   // Store client name for use in mqttReconnect
-  mqttClient.setBufferSize(512); // Increased for health JSON (~350 bytes worst case)
+  mqttClient.setBufferSize(768); // Includes extended health JSON metrics
 
   // Set health monitoring topics
   snprintf(MQTT_TOPIC_HEALTH_STATUS, sizeof(MQTT_TOPIC_HEALTH_STATUS), "%s/health/status", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_RSSI, sizeof(MQTT_TOPIC_HEALTH_RSSI), "%s/health/rssi", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_HEAP, sizeof(MQTT_TOPIC_HEALTH_HEAP), "%s/health/heap", device_prefix);
+  snprintf(MQTT_TOPIC_HEALTH_MIN_HEAP, sizeof(MQTT_TOPIC_HEALTH_MIN_HEAP), "%s/health/min_heap", device_prefix);
+  snprintf(MQTT_TOPIC_HEALTH_MAX_ALLOC_HEAP, sizeof(MQTT_TOPIC_HEALTH_MAX_ALLOC_HEAP), "%s/health/max_alloc_heap", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_UPTIME, sizeof(MQTT_TOPIC_HEALTH_UPTIME), "%s/health/uptime", device_prefix);
+  snprintf(MQTT_TOPIC_HEALTH_LOOP_RATE, sizeof(MQTT_TOPIC_HEALTH_LOOP_RATE), "%s/health/loop_iterations_per_second", device_prefix);
+  snprintf(MQTT_TOPIC_HEALTH_LOOP_AVG_US, sizeof(MQTT_TOPIC_HEALTH_LOOP_AVG_US), "%s/health/loop_average_duration_us", device_prefix);
+  snprintf(MQTT_TOPIC_HEALTH_LOOP_MAX_US, sizeof(MQTT_TOPIC_HEALTH_LOOP_MAX_US), "%s/health/loop_max_duration_us", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_WIFI, sizeof(MQTT_TOPIC_HEALTH_WIFI), "%s/health/wifi", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_MQTT, sizeof(MQTT_TOPIC_HEALTH_MQTT), "%s/health/mqtt", device_prefix);
   snprintf(MQTT_TOPIC_HEALTH_MQTT_FAILS, sizeof(MQTT_TOPIC_HEALTH_MQTT_FAILS), "%s/health/mqtt_fails", device_prefix);
@@ -930,9 +1085,16 @@ void setup() {
   InfoLogger->println("Health monitoring initialized");
 
   EspMultiLogger::setTelnetWelcomeCallback(myTelnetWelcome);
+
+  lastCompletedLoopMillis = millis();
+  if (xTaskCreatePinnedToCore(loopWatchdogTask, "loopWatchdog", 3072, NULL, 1, NULL, 0) != pdPASS) {
+    Serial.println("Failed to start loop watchdog; restarting ESP");
+    ESP.restart();
+  }
 }
 
 void loop() {
+  unsigned long loopStartMicros = micros();
   // Begin Generic loop
   ArduinoOTA.handle();
   EspMultiLogger::loopLogger();
@@ -945,5 +1107,9 @@ void loop() {
     publishHealthMetrics();
   }
 
+  healthMonitor.recordLoopIteration(micros() - loopStartMicros);
+  portENTER_CRITICAL(&loopWatchdogMux);
+  lastCompletedLoopMillis = millis();
+  portEXIT_CRITICAL(&loopWatchdogMux);
 }
 
