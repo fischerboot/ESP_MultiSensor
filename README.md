@@ -6,6 +6,7 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
 
 - **WiFi Connectivity:** Uses [WiFiManager](https://github.com/tzapu/WiFiManager) to automatically create a hotspot if WiFi credentials are missing or invalid. Credentials are entered via a captive portal and stored on the ESP—no need to hardcode them.
 - **MQTT Integration:** Controls each GPIO output with MQTT commands. MQTT authentication is supported if configured.
+- **WLED Audio Sync:** In the selected `audio_sync` or `audio_sync_all` pattern, receives WLED Audio Reactive UDP sync on multicast `239.0.0.1:11988`. Audio volume controls chase brightness and speed in `audio_sync`, or the brightness of all continuously lit LEDs in `audio_sync_all`. Both WLED sync packet versions (v1 and v2) are accepted.
 - **GPIO Outputs:** D0-D14 can be controlled individually using MQTT commands.
 - **OTA Updates:** Supports over-the-air firmware updates via ArduinoOTA.
 - **Logging:** Uses EspMultiLogger for structured logging and debugging.
@@ -24,7 +25,7 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
    Set your MQTT server address, port, and (optionally) authentication in `main.cpp`.
 
 3. **Test GPIO LEDs:**
-   At startup, the firmware runs the `chase` pattern across logical outputs D0-D14; connect each LED with a series resistor. On this NodeMCU-32S, the sketch maps them in order to GPIO4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, and 33. UART0 pins, boot-strapping pins, flash pins, and input-only pins are excluded to keep upload and boot reliable. Select patterns by publishing to `<device_prefix>/gpio/pattern/set`: `chase`, `alternate`, `wave`, `twinkle`, `twinkle_fast`, `on`, or `off`. `on` switches all LEDs on, and `twinkle_fast` updates on every main-loop iteration and suppresses per-pin debug output for speed. A command to an individual GPIO topic stops the animation and switches to manual control. The onboard LED on CH340 boards (GPIO2) lights while the WiFi configuration hotspot is active.
+   At startup, the firmware runs the `chase` pattern across logical outputs D0-D14; connect each LED with a series resistor. On this NodeMCU-32S, the sketch maps them in order to GPIO4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, and 33. UART0 pins, boot-strapping pins, flash pins, and input-only pins are excluded to keep upload and boot reliable. Select patterns by publishing to `<device_prefix>/gpio/pattern/set`: `chase`, `alternate`, `wave`, `twinkle`, `twinkle_fast`, `audio_sync`, `audio_sync_all`, `on`, or `off`. `on` switches all LEDs on, and `twinkle_fast` updates on every main-loop iteration and suppresses per-pin debug output for speed. A command to an individual GPIO topic stops the animation and switches to manual control. The onboard LED on CH340 boards (GPIO2) lights while the WiFi configuration hotspot is active.
 
 4. **Control GPIOs via MQTT:**
    Publish to `<device_prefix>/gpio/D<n>/set`, where `<n>` is 0 through 14. Payloads `ON`/`1` switch the output high; `OFF`/`0` switch it low. For example: `ESP_Default/gpio/D0/set` with payload `ON`.
@@ -32,6 +33,8 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
    Set global LED brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/brightness/set`. `0` is off and `100` is full brightness; PWM dimming applies to the external LEDs and the onboard LED on GPIO2. In active patterns, the brightness is retained by each LED state change.
 
    Set an individual output's brightness by publishing an integer from `0` to `100` to `<device_prefix>/gpio/D<n>/brightness/set`, where `<n>` is 0 through 14. For example, publish `35` to `ESP_Default/gpio/D2/brightness/set` to set D2 to 35%. This changes only that output and takes effect immediately if it is on. The global brightness topic sets all output levels at once; per-output levels are runtime-only and reset to 100% after restart.
+
+   Select `audio_sync` or `audio_sync_all` through the pattern topic to enable WLED Audio Reactive input on multicast `239.0.0.1:11988`; packets are discarded in all other modes. In `audio_sync`, the smoothed audio level controls chase brightness and interval, and audio peaks advance the chase. In `audio_sync_all`, all GPIO LEDs stay on and only their brightness follows the audio level. If packets stop for 2.5 seconds, the device returns to the normal chase pattern.
 
 5. **Build & Upload:**
    Use PlatformIO to build and upload the firmware to the NodeMCU-32S connected on COM5.

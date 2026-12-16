@@ -15,6 +15,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_system.h>
+#include <WiFiUdp.h>
+#include <math.h>
 
 /*
 Configuration
@@ -38,6 +40,12 @@ unsigned long lastMqttAttempt = 0;
 #define MQTT_WATCHDOG_TIMEOUT_MS 600000UL
 #define WATCHDOG_REBOOT_LIMIT 3U
 #define WATCHDOG_REBOOT_WINDOW_SECONDS 1800U
+#define WLED_AUDIO_SYNC_PORT 11988
+#define WLED_AUDIO_SYNC_TIMEOUT_MS 2500UL
+#define WLED_AUDIO_SYNC_FULL_SCALE 220.0f
+
+const IPAddress WLED_AUDIO_SYNC_MULTICAST_IP(239, 0, 0, 1);
+WiFiUDP wledAudioSyncUdp;
 
 static portMUX_TYPE loopWatchdogMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t lastCompletedLoopMillis = 0;
@@ -123,12 +131,17 @@ enum GpioPattern {
   GPIO_PATTERN_TWINKLE_FAST,
   GPIO_PATTERN_ON,
   GPIO_PATTERN_OFF,
-  GPIO_PATTERN_MANUAL
+  GPIO_PATTERN_MANUAL,
+  GPIO_PATTERN_AUDIO_SYNC,
+  GPIO_PATTERN_AUDIO_SYNC_ALL
 };
 GpioPattern activeGpioPattern = GPIO_PATTERN_CHASE;
 bool gpioOutputStates[GPIO_OUTPUT_COUNT] = {};
 uint8_t gpioOutputBrightnessPercent[GPIO_OUTPUT_COUNT] = {};
 uint8_t gpioBrightnessPercent = 100;
+uint8_t audioSyncBrightnessPercent = 0;
+uint32_t lastAudioSyncPacketMillis = 0;
+bool audioSyncPeakPending = false;
 size_t gpioPatternStep = 0;
 unsigned long lastGpioPatternUpdate = 0;
 bool gpioPatternNeedsUpdate = false;
@@ -532,8 +545,15 @@ const char* gpioPatternName(GpioPattern pattern) {
     case GPIO_PATTERN_ON: return "on";
     case GPIO_PATTERN_OFF: return "off";
     case GPIO_PATTERN_MANUAL: return "manual";
+    case GPIO_PATTERN_AUDIO_SYNC: return "audio_sync";
+    case GPIO_PATTERN_AUDIO_SYNC_ALL: return "audio_sync_all";
   }
   return "unknown";
+}
+
+bool isAudioSyncPattern(GpioPattern pattern) {
+  return pattern == GPIO_PATTERN_AUDIO_SYNC ||
+         pattern == GPIO_PATTERN_AUDIO_SYNC_ALL;
 }
 
 void setGpioOutput(size_t outputIndex, bool high, bool logChange = true, bool forceUpdate = false) {
@@ -541,9 +561,11 @@ void setGpioOutput(size_t outputIndex, bool high, bool logChange = true, bool fo
   if (!stateChanged && !forceUpdate) return;
 
   gpioOutputStates[outputIndex] = high;
-  uint8_t pwmValue = high
-    ? static_cast<uint8_t>((gpioOutputBrightnessPercent[outputIndex] * 255U) / 100U)
-    : 0;
+  uint16_t brightnessPercent = gpioOutputBrightnessPercent[outputIndex];
+  if (isAudioSyncPattern(activeGpioPattern)) {
+    brightnessPercent = (brightnessPercent * audioSyncBrightnessPercent) / 100U;
+  }
+  uint8_t pwmValue = high ? static_cast<uint8_t>((brightnessPercent * 255U) / 100U) : 0;
   analogWrite(GPIO_OUTPUT_PINS[outputIndex], pwmValue);
   if (logChange && stateChanged) {
     InfoLogger->printf("GPIO output D%u (GPIO %u) set %s\n",
@@ -587,10 +609,84 @@ void selectGpioPattern(GpioPattern pattern) {
   activeGpioPattern = pattern;
   gpioPatternStep = 0;
   gpioPatternNeedsUpdate = pattern != GPIO_PATTERN_OFF;
+  if (isAudioSyncPattern(pattern)) {
+    audioSyncBrightnessPercent = 0;
+    audioSyncPeakPending = false;
+    lastAudioSyncPacketMillis = millis();
+    lastGpioPatternUpdate = lastAudioSyncPacketMillis;
+  }
   if (pattern == GPIO_PATTERN_ON) {
     setAllGpioOutputs(true);
   }
   InfoLogger->printf("GPIO pattern selected: %s\n", gpioPatternName(pattern));
+}
+
+void maintainWledAudioSyncListener() {
+  static bool listening = false;
+  static uint32_t lastStartAttempt = 0;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (listening) {
+      wledAudioSyncUdp.stop();
+      listening = false;
+    }
+    return;
+  }
+
+  if (listening || millis() - lastStartAttempt < 5000UL) return;
+  lastStartAttempt = millis();
+  listening = wledAudioSyncUdp.beginMulticast(
+    WLED_AUDIO_SYNC_MULTICAST_IP, WLED_AUDIO_SYNC_PORT);
+  if (listening) {
+    InfoLogger->printf("WLED Audio Sync listening on 239.0.0.1:%u\n",
+                       static_cast<unsigned int>(WLED_AUDIO_SYNC_PORT));
+  } else {
+    InfoLogger->println("Failed to join WLED Audio Sync multicast group");
+  }
+}
+
+void receiveWledAudioSync() {
+  const int packetSize = wledAudioSyncUdp.parsePacket();
+  if (packetSize <= 0) return;
+
+  if (!isAudioSyncPattern(activeGpioPattern)) {
+    while (wledAudioSyncUdp.available()) wledAudioSyncUdp.read();
+    return;
+  }
+
+  const bool isV2 = packetSize == 44;
+  const bool isV1 = packetSize == 88;
+  if (!isV1 && !isV2) {
+    while (wledAudioSyncUdp.available()) wledAudioSyncUdp.read();
+    return;
+  }
+
+  uint8_t packet[88] = {};
+  const int bytesRead = wledAudioSyncUdp.read(packet, packetSize);
+  if (bytesRead != packetSize || packet[5] != '\0') return;
+
+  float sampleSmoothed;
+  bool samplePeak;
+  if (isV2 && memcmp(packet, "00002", 5) == 0) {
+    memcpy(&sampleSmoothed, packet + 12, sizeof(sampleSmoothed));
+    samplePeak = packet[16] != 0;
+  } else if (isV1 && memcmp(packet, "00001", 5) == 0) {
+    int32_t sampleAgc;
+    memcpy(&sampleAgc, packet + 40, sizeof(sampleAgc));
+    sampleSmoothed = static_cast<float>(sampleAgc);
+    samplePeak = packet[52] != 0;
+  } else {
+    return;
+  }
+
+  if (!isfinite(sampleSmoothed) || sampleSmoothed < 0.0f || sampleSmoothed > 255.0f) return;
+
+  float normalizedLevel = sampleSmoothed / WLED_AUDIO_SYNC_FULL_SCALE;
+  if (normalizedLevel > 1.0f) normalizedLevel = 1.0f;
+  audioSyncBrightnessPercent = static_cast<uint8_t>(normalizedLevel * 100.0f);
+  audioSyncPeakPending = audioSyncPeakPending || samplePeak;
+  lastAudioSyncPacketMillis = millis();
+  gpioPatternNeedsUpdate = true;
 }
 
 void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
@@ -659,12 +755,16 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
       selectGpioPattern(GPIO_PATTERN_TWINKLE);
     } else if (payloadEquals(payload, length, "twinkle_fast")) {
       selectGpioPattern(GPIO_PATTERN_TWINKLE_FAST);
+    } else if (payloadEquals(payload, length, "audio_sync")) {
+      selectGpioPattern(GPIO_PATTERN_AUDIO_SYNC);
+    } else if (payloadEquals(payload, length, "audio_sync_all")) {
+      selectGpioPattern(GPIO_PATTERN_AUDIO_SYNC_ALL);
     } else if (payloadEquals(payload, length, "on")) {
       selectGpioPattern(GPIO_PATTERN_ON);
     } else if (payloadEquals(payload, length, "off")) {
       selectGpioPattern(GPIO_PATTERN_OFF);
     } else {
-      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, on, or off");
+      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, audio_sync, audio_sync_all, on, or off");
     }
     return;
   }
@@ -701,9 +801,50 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
 }
 
 void updateGpioPattern() {
+  unsigned long now = millis();
+  if (isAudioSyncPattern(activeGpioPattern)) {
+    if (now - lastAudioSyncPacketMillis >= WLED_AUDIO_SYNC_TIMEOUT_MS) {
+      setAllGpioOutputs(false);
+      audioSyncBrightnessPercent = 0;
+      audioSyncPeakPending = false;
+      activeGpioPattern = GPIO_PATTERN_CHASE;
+      gpioPatternStep = 0;
+      gpioPatternNeedsUpdate = true;
+      lastGpioPatternUpdate = 0;
+      InfoLogger->println("WLED Audio Sync timed out; returning to chase pattern");
+    } else {
+      if (activeGpioPattern == GPIO_PATTERN_AUDIO_SYNC_ALL) {
+        if (gpioPatternNeedsUpdate) {
+          gpioPatternNeedsUpdate = false;
+          for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+            setGpioOutput(i, true, false, true);
+          }
+        }
+        return;
+      }
+
+      unsigned long interval = 500UL - (audioSyncBrightnessPercent * 4UL);
+      bool advanceForPeak = audioSyncPeakPending &&
+                            now - lastGpioPatternUpdate >= 80UL;
+      bool advanceForInterval = now - lastGpioPatternUpdate >= interval;
+      if (advanceForPeak || advanceForInterval) {
+        gpioPatternStep = (gpioPatternStep + 1) % GPIO_OUTPUT_COUNT;
+        lastGpioPatternUpdate = now;
+        audioSyncPeakPending = false;
+      }
+
+      if (gpioPatternNeedsUpdate || advanceForPeak || advanceForInterval) {
+        gpioPatternNeedsUpdate = false;
+        for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+          setGpioOutput(i, i == gpioPatternStep, false, i == gpioPatternStep);
+        }
+      }
+      return;
+    }
+  }
+
   if (activeGpioPattern == GPIO_PATTERN_OFF || activeGpioPattern == GPIO_PATTERN_MANUAL) return;
 
-  unsigned long now = millis();
   unsigned long interval = 250;
   if (activeGpioPattern == GPIO_PATTERN_CHASE) interval = 1000;
   else if (activeGpioPattern == GPIO_PATTERN_ALTERNATE) interval = 500;
@@ -756,6 +897,8 @@ void updateGpioPattern() {
 
     case GPIO_PATTERN_OFF:
     case GPIO_PATTERN_MANUAL:
+    case GPIO_PATTERN_AUDIO_SYNC:
+    case GPIO_PATTERN_AUDIO_SYNC_ALL:
       break;
   }
 }
@@ -1099,6 +1242,8 @@ void loop() {
   ArduinoOTA.handle();
   EspMultiLogger::loopLogger();
 
+  maintainWledAudioSyncListener();
+  receiveWledAudioSync();
   handleMqttConnection();
   updateGpioPattern();
 
