@@ -4,14 +4,14 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
 
 ## Features
 
-- **WiFi Connectivity:** Uses [WiFiManager](https://github.com/tzapu/WiFiManager) to automatically create a hotspot if WiFi credentials are missing or invalid. Credentials are entered via a captive portal and stored on the ESP—no need to hardcode them.
+- **WiFi Connectivity:** Uses [WiFiManager](https://github.com/tzapu/WiFiManager) to automatically create a hotspot if WiFi credentials are missing or invalid. Credentials are entered via a captive portal and stored on the ESP—no need to hardcode them. If Wi-Fi disconnects during operation, the firmware requests a reconnect immediately and retries every five seconds until the connection returns.
 - **MQTT Integration:** Controls each GPIO output with MQTT commands. MQTT authentication is supported if configured.
 - **WLED Audio Sync:** In the selected `audio_sync` or `audio_sync_all` pattern, receives WLED Audio Reactive UDP sync on multicast `239.0.0.1:11988`. Audio volume controls chase brightness and speed in `audio_sync`, or the brightness of all continuously lit LEDs in `audio_sync_all`. Both WLED sync packet versions (v1 and v2) are accepted.
 - **GPIO Outputs:** D0-D14 can be controlled individually using MQTT commands.
-- **OTA Updates:** Supports over-the-air firmware updates via ArduinoOTA.
+- **OTA Updates:** Supports over-the-air firmware updates via ArduinoOTA. MQTT and other normal loop work are paused during an update so reconnect attempts cannot interrupt OTA reception; MQTT resumes after a failed update or the device reboot.
 - **Logging:** Uses EspMultiLogger for structured logging and debugging.
 - **Loop Watchdog:** Restarts the ESP if the main loop does not complete an iteration for five minutes.
-- **MQTT Watchdog:** Restarts the ESP after ten minutes of continuous MQTT disconnection while Wi-Fi remains connected.
+- **MQTT Watchdog:** Restarts the ESP after ten minutes of continuous MQTT disconnection, regardless of Wi-Fi status. The reboot guard still limits watchdog restarts.
 - **Reboot Guard:** A watchdog can restart the ESP only three times within thirty minutes; further watchdog restarts are blocked until the window expires or the ESP loses RTC memory on a full power cycle.
 
 ## Usage
@@ -25,7 +25,7 @@ This project configures fifteen logical outputs (D0-D14) on a NodeMCU-32S ESP32.
    Set your MQTT server address, port, and (optionally) authentication in `main.cpp`.
 
 3. **Test GPIO LEDs:**
-   At startup, the firmware runs the `chase` pattern across logical outputs D0-D14; connect each LED with a series resistor. On this NodeMCU-32S, the sketch maps them in order to GPIO4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, and 33. UART0 pins, boot-strapping pins, flash pins, and input-only pins are excluded to keep upload and boot reliable. Select patterns by publishing to `<device_prefix>/gpio/pattern/set`: `chase`, `alternate`, `wave`, `twinkle`, `twinkle_fast`, `audio_sync`, `audio_sync_all`, `on`, or `off`. `on` switches all LEDs on, and `twinkle_fast` updates on every main-loop iteration and suppresses per-pin debug output for speed. A command to an individual GPIO topic stops the animation and switches to manual control. The onboard LED on CH340 boards (GPIO2) lights while the WiFi configuration hotspot is active.
+   At startup, the firmware runs the `chase` pattern across logical outputs D0-D14; connect each LED with a series resistor. On this NodeMCU-32S, the sketch maps them in order to GPIO4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, and 33. UART0 pins, boot-strapping pins, flash pins, and input-only pins are excluded to keep upload and boot reliable. Select patterns by publishing to `<device_prefix>/gpio/pattern/set`: `chase`, `alternate`, `wave`, `twinkle`, `twinkle_fast`, `audio_sync`, `audio_sync_all`, `on`, `off`, or `individual`. In `individual` mode, each output is controlled independently by its `<device_prefix>/gpio/D<n>/set` topic. The shared topic `MyLED/gpio/pattern` accepts the same patterns and controls every subscribed device; publishing `local` there restores that device's last local pattern. Commands received on either topic replace the active pattern; the local `<device_prefix>/gpio/pattern/set` topic is not rewritten by global commands. `on` switches all LEDs on, and `twinkle_fast` updates on every main-loop iteration and suppresses per-pin debug output for speed. The onboard LED on CH340 boards (GPIO2) lights while the WiFi configuration hotspot is active.
 
 4. **Control GPIOs via MQTT:**
    Publish to `<device_prefix>/gpio/D<n>/set`, where `<n>` is 0 through 14. Payloads `ON`/`1` switch the output high; `OFF`/`0` switch it low. For example: `ESP_Default/gpio/D0/set` with payload `ON`.

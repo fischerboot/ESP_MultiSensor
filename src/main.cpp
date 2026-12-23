@@ -21,7 +21,7 @@
 /*
 Configuration
 */
-const char* versionStr = "20260331v1.15";
+const char* versionStr = "20261222v2.00";
 
 #define MQTT_PASS_LEN 80
 
@@ -35,6 +35,7 @@ char mqtt_pass[MQTT_PASS_LEN] = "";
 
 #define MQTT_RETRY_INTERVAL 5000 // ms
 unsigned long lastMqttAttempt = 0;
+#define WIFI_RECONNECT_INTERVAL_MS 5000UL
 #define MQTT_HEALTH_EXPIRE_AFTER_SECONDS 300U
 #define LOOP_WATCHDOG_TIMEOUT_MS 300000UL
 #define MQTT_WATCHDOG_TIMEOUT_MS 600000UL
@@ -136,7 +137,10 @@ enum GpioPattern {
   GPIO_PATTERN_AUDIO_SYNC_ALL
 };
 GpioPattern activeGpioPattern = GPIO_PATTERN_CHASE;
+GpioPattern localGpioPattern = GPIO_PATTERN_CHASE;
 bool gpioOutputStates[GPIO_OUTPUT_COUNT] = {};
+bool individualOutputStates[GPIO_OUTPUT_COUNT] = {};
+bool individualOutputStateKnown[GPIO_OUTPUT_COUNT] = {};
 uint8_t gpioOutputBrightnessPercent[GPIO_OUTPUT_COUNT] = {};
 uint8_t gpioBrightnessPercent = 100;
 uint8_t audioSyncBrightnessPercent = 0;
@@ -147,9 +151,11 @@ unsigned long lastGpioPatternUpdate = 0;
 bool gpioPatternNeedsUpdate = false;
 bool gpioTopicsSubscribed = false;
 bool gpioBrightnessTopicsSubscribed = false;
+bool globalPatternTopicSubscribed = false;
 bool onboardLedState = false;
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+bool otaInProgress = false;
 
 bool tzApplied = false;      // true if POSIX TZ was applied by system
 bool tzFallbackActive = false; // true if we forced CET fallback
@@ -237,6 +243,7 @@ bool on = true;
 HealthMonitor healthMonitor;
 #define DEFAULT_DEVICE_PREFIX "ESP_Default"
 char device_prefix[16] = DEFAULT_DEVICE_PREFIX ; // Default prefix
+const char* MQTT_TOPIC_GLOBAL_PATTERN = "MyLED/gpio/pattern";
 
 // Auto-discovery platform selection
 enum DiscoveryPlatform { DISCOVERY_NONE = 0, DISCOVERY_HOMEASSISTANT = 1 };
@@ -544,7 +551,7 @@ const char* gpioPatternName(GpioPattern pattern) {
     case GPIO_PATTERN_TWINKLE_FAST: return "twinkle_fast";
     case GPIO_PATTERN_ON: return "on";
     case GPIO_PATTERN_OFF: return "off";
-    case GPIO_PATTERN_MANUAL: return "manual";
+    case GPIO_PATTERN_MANUAL: return "individual";
     case GPIO_PATTERN_AUDIO_SYNC: return "audio_sync";
     case GPIO_PATTERN_AUDIO_SYNC_ALL: return "audio_sync_all";
   }
@@ -608,7 +615,14 @@ void selectGpioPattern(GpioPattern pattern) {
   setAllGpioOutputs(false);
   activeGpioPattern = pattern;
   gpioPatternStep = 0;
-  gpioPatternNeedsUpdate = pattern != GPIO_PATTERN_OFF;
+  gpioPatternNeedsUpdate = pattern != GPIO_PATTERN_OFF && pattern != GPIO_PATTERN_MANUAL;
+  if (pattern == GPIO_PATTERN_MANUAL) {
+    for (size_t i = 0; i < GPIO_OUTPUT_COUNT; i++) {
+      if (individualOutputStateKnown[i]) {
+        setGpioOutput(i, individualOutputStates[i]);
+      }
+    }
+  }
   if (isAudioSyncPattern(pattern)) {
     audioSyncBrightnessPercent = 0;
     audioSyncPeakPending = false;
@@ -642,6 +656,38 @@ void maintainWledAudioSyncListener() {
                        static_cast<unsigned int>(WLED_AUDIO_SYNC_PORT));
   } else {
     InfoLogger->println("Failed to join WLED Audio Sync multicast group");
+  }
+}
+
+void maintainWifiConnection() {
+  if (otaInProgress) return;
+
+  static uint32_t lastReconnectAttempt = 0;
+  static bool wasDisconnected = false;
+
+  const int wifiStatus = static_cast<int>(WiFi.status());
+  if (wifiStatus == WL_CONNECTED) {
+    if (wasDisconnected) {
+      Serial.println("Wi-Fi connection restored");
+      wasDisconnected = false;
+    }
+    return;
+  }
+
+  const uint32_t now = millis();
+  if (!wasDisconnected) {
+    Serial.printf("Wi-Fi disconnected (status %d)\n", wifiStatus);
+    wasDisconnected = true;
+    lastReconnectAttempt = now - WIFI_RECONNECT_INTERVAL_MS;
+  }
+
+  if (static_cast<uint32_t>(now - lastReconnectAttempt) < WIFI_RECONNECT_INTERVAL_MS) return;
+
+  lastReconnectAttempt = now;
+  if (WiFi.reconnect()) {
+    Serial.println("Wi-Fi reconnect requested");
+  } else {
+    Serial.println("Wi-Fi reconnect request failed");
   }
 }
 
@@ -744,28 +790,47 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
 
   char patternTopic[64];
   snprintf(patternTopic, sizeof(patternTopic), "%s/gpio/pattern/set", device_prefix);
-  if (strcmp(topic, patternTopic) == 0) {
-    if (payloadEquals(payload, length, "chase") || payloadEquals(payload, length, "test")) {
-      selectGpioPattern(GPIO_PATTERN_CHASE);
-    } else if (payloadEquals(payload, length, "alternate")) {
-      selectGpioPattern(GPIO_PATTERN_ALTERNATE);
-    } else if (payloadEquals(payload, length, "wave")) {
-      selectGpioPattern(GPIO_PATTERN_WAVE);
-    } else if (payloadEquals(payload, length, "twinkle")) {
-      selectGpioPattern(GPIO_PATTERN_TWINKLE);
-    } else if (payloadEquals(payload, length, "twinkle_fast")) {
-      selectGpioPattern(GPIO_PATTERN_TWINKLE_FAST);
-    } else if (payloadEquals(payload, length, "audio_sync")) {
-      selectGpioPattern(GPIO_PATTERN_AUDIO_SYNC);
-    } else if (payloadEquals(payload, length, "audio_sync_all")) {
-      selectGpioPattern(GPIO_PATTERN_AUDIO_SYNC_ALL);
-    } else if (payloadEquals(payload, length, "on")) {
-      selectGpioPattern(GPIO_PATTERN_ON);
-    } else if (payloadEquals(payload, length, "off")) {
-      selectGpioPattern(GPIO_PATTERN_OFF);
-    } else {
-      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, audio_sync, audio_sync_all, on, or off");
+  const bool isLocalPatternTopic = strcmp(topic, patternTopic) == 0;
+  const bool isGlobalPatternTopic = strcmp(topic, MQTT_TOPIC_GLOBAL_PATTERN) == 0;
+  if (isLocalPatternTopic || isGlobalPatternTopic) {
+    if (isGlobalPatternTopic && payloadEquals(payload, length, "local")) {
+      selectGpioPattern(localGpioPattern);
+      return;
     }
+
+    GpioPattern requestedPattern = GPIO_PATTERN_CHASE;
+    bool validPattern = true;
+    if (payloadEquals(payload, length, "chase") || payloadEquals(payload, length, "test")) {
+      requestedPattern = GPIO_PATTERN_CHASE;
+    } else if (payloadEquals(payload, length, "alternate")) {
+      requestedPattern = GPIO_PATTERN_ALTERNATE;
+    } else if (payloadEquals(payload, length, "wave")) {
+      requestedPattern = GPIO_PATTERN_WAVE;
+    } else if (payloadEquals(payload, length, "twinkle")) {
+      requestedPattern = GPIO_PATTERN_TWINKLE;
+    } else if (payloadEquals(payload, length, "twinkle_fast")) {
+      requestedPattern = GPIO_PATTERN_TWINKLE_FAST;
+    } else if (payloadEquals(payload, length, "audio_sync")) {
+      requestedPattern = GPIO_PATTERN_AUDIO_SYNC;
+    } else if (payloadEquals(payload, length, "audio_sync_all")) {
+      requestedPattern = GPIO_PATTERN_AUDIO_SYNC_ALL;
+    } else if (payloadEquals(payload, length, "on")) {
+      requestedPattern = GPIO_PATTERN_ON;
+    } else if (payloadEquals(payload, length, "off")) {
+      requestedPattern = GPIO_PATTERN_OFF;
+    } else if (payloadEquals(payload, length, "individual")) {
+      requestedPattern = GPIO_PATTERN_MANUAL;
+    } else {
+      validPattern = false;
+    }
+
+    if (!validPattern) {
+      InfoLogger->println("Unknown GPIO pattern; use chase, alternate, wave, twinkle, twinkle_fast, audio_sync, audio_sync_all, on, off, or individual");
+      return;
+    }
+
+    if (isLocalPatternTopic) localGpioPattern = requestedPattern;
+    selectGpioPattern(requestedPattern);
     return;
   }
 
@@ -788,6 +853,9 @@ void handleGpioMqttMessage(char* topic, byte* payload, unsigned int length) {
       return;
     }
 
+    individualOutputStates[i] = outputHigh;
+    individualOutputStateKnown[i] = true;
+    localGpioPattern = GPIO_PATTERN_MANUAL;
     if (activeGpioPattern != GPIO_PATTERN_MANUAL) {
       setAllGpioOutputs(false);
       activeGpioPattern = GPIO_PATTERN_MANUAL;
@@ -904,6 +972,8 @@ void updateGpioPattern() {
 }
 
 void handleMqttConnection() {
+  if (otaInProgress) return;
+
   if (mqttClient.connected()){
     mqttOutageStartMillis = millis();
     mqttClient.loop();
@@ -928,6 +998,16 @@ void handleMqttConnection() {
         InfoLogger->println("Failed to subscribe to individual GPIO brightness topics");
       }
     }
+    if (!globalPatternTopicSubscribed) {
+      if (mqttClient.subscribe(MQTT_TOPIC_GLOBAL_PATTERN)) {
+        globalPatternTopicSubscribed = true;
+        InfoLogger->printf("Subscribed to global GPIO pattern topic: %s\n",
+                           MQTT_TOPIC_GLOBAL_PATTERN);
+      } else {
+        InfoLogger->printf("Failed to subscribe to global GPIO pattern topic: %s\n",
+                           MQTT_TOPIC_GLOBAL_PATTERN);
+      }
+    }
     // Publish discovery messages on first connection
     if (!discoveryPublished && discoveryPlatform != DISCOVERY_NONE) {
       publishDiscoveryMessages();
@@ -939,12 +1019,12 @@ void handleMqttConnection() {
     healthMonitor.setMQTTConnected(false);
     gpioTopicsSubscribed = false;
     gpioBrightnessTopicsSubscribed = false;
+    globalPatternTopicSubscribed = false;
     discoveryPublished = false; // Reset on disconnect
     unsigned long now = millis();
     if (mqttOutageStartMillis == 0) {
       mqttOutageStartMillis = now;
-    } else if (WiFi.status() == WL_CONNECTED &&
-               now - mqttOutageStartMillis >= MQTT_WATCHDOG_TIMEOUT_MS) {
+    } else if (now - mqttOutageStartMillis >= MQTT_WATCHDOG_TIMEOUT_MS) {
       requestGuardedRestart("MQTT watchdog timeout");
     }
     if (now - lastMqttAttempt < MQTT_RETRY_INTERVAL) return;
@@ -1162,6 +1242,10 @@ void setup() {
   // ArduinoOTA.setPasswordHash("21232f297a57a5a743894a0e4a801fc3");
 
   ArduinoOTA.onStart([]() {
+    otaInProgress = true;
+    mqttOutageStartMillis = millis();
+    mqttClient.disconnect();
+
     String type;
     if (ArduinoOTA.getCommand() == U_FLASH) {
       type = "sketch";
@@ -1174,11 +1258,15 @@ void setup() {
   });
   ArduinoOTA.onEnd([]() {
     InfoLogger->println("\nEnd");
+    otaInProgress = false;
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
     InfoLogger->printf("Progress: %u%%\r", (progress / (total / 100)));
   });
   ArduinoOTA.onError([](ota_error_t error) {
+    otaInProgress = false;
+    mqttOutageStartMillis = millis();
+
     InfoLogger->printf("Error[%u]: ", error);
     if (error == OTA_AUTH_ERROR) {
       InfoLogger->println("Auth Failed");
@@ -1239,7 +1327,15 @@ void setup() {
 void loop() {
   unsigned long loopStartMicros = micros();
   // Begin Generic loop
+  maintainWifiConnection();
   ArduinoOTA.handle();
+  if (otaInProgress) {
+    portENTER_CRITICAL(&loopWatchdogMux);
+    lastCompletedLoopMillis = millis();
+    portEXIT_CRITICAL(&loopWatchdogMux);
+    return;
+  }
+
   EspMultiLogger::loopLogger();
 
   maintainWledAudioSyncListener();
@@ -1256,5 +1352,6 @@ void loop() {
   portENTER_CRITICAL(&loopWatchdogMux);
   lastCompletedLoopMillis = millis();
   portEXIT_CRITICAL(&loopWatchdogMux);
+  
 }
 
